@@ -32,6 +32,7 @@ directory. Details and authorship: [Licence and provenance](#licence-and-provena
 - FineWine runtime series
   - [`runtime/`](#runtime--finewines-own-wine-runtime) (Wine)
   - [`fex/`](#fex--the-x64-emulator) (FEX)
+  - [`rosetta/`](#rosetta--the-x86_64-runtime-under-rosetta-2) (Wine, x86_64)
   - [`dxmt/`](#dxmt--direct3d-10-and-11-on-metal) (DXMT)
   - [`dxvk/`](#dxvk--dxvks-direct3d-9-for-the-finewine-runtime) (DXVK)
   - [`gldirect/`](#gldirect--gldirect-5-opengl-1x-on-direct3d-9) (GLDirect)
@@ -51,7 +52,8 @@ directory. Details and authorship: [Licence and provenance](#licence-and-provena
 | `ARM` | 17 (`stage1-macos` 7, `stage2-dwproton/ace-core` 6, `misc` 4) + `winemac-shim/fwalpha.m` | Wine 11.21 | `scripts/build-wine-arm.sh apply` | Patcher, ARM; also the base of FineWine's runtime |
 | `runtime` | 143 | Wine 12.0-rc1, after `ARM` | `scripts/build-finewine-runtime.sh apply` | FineWine |
 | `fex` | 17 | FEX-2612 | `scripts/build-fex.sh` | FineWine |
-| `dxmt` | 20 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
+| `dxmt` | 21 + meson cross file | DXMT (`DXMT_COMMIT`) | `scripts/build-dxmt.sh` | FineWine |
+| `rosetta` | 3 + 1 replacement | Wine 12.0-rc1, after the part of `runtime` an x86_64 Wine can take | `scripts/build-rosetta-runtime.sh` | FineWine, x86_64 runtime (experimental) |
 | `dxvk` | 3 | DXVK 1.10.3 from CrossOver's source archive | `scripts/build-dxvk.sh` | FineWine |
 | `gldirect` | 1 | GLDirect (`GLDIRECT_COMMIT`) | `scripts/build-gldirect.sh` | FineWine |
 | `mtld3d` | 3 | mtld3d v0.18.0 | `scripts/build-mtld3d.sh build` | FineWine |
@@ -75,7 +77,8 @@ other projects named above. As derivative works, the Wine patches (`x64/stage1-m
 | Wine series (`x64/stage1-macos`, `x64/stage2-dwproton`, `ARM`, `runtime`) | LGPL-2.1-or-later | `stage2-dwproton/*` retain upstream authorship (Etaash Mathamsetty, Ziia Shi / mkrsym1, NelloKudo and other dw-proton contributors); `ace-core` also carries patches by Mary (mary-ext), shxrrydw, Nello De Gregoris and Alexandre Julliard; `runtime` ports name Proton, MacGameFix and Siliconium where they come from |
 | `x64/moltenvk`, `moltenvk` (and their `spirv-cross/`) | Apache-2.0, like MoltenVK and SPIRV-Cross | `x64/moltenvk` 0001-0006 and its SPIRV-Cross patch from mary-ext/crossover-wine-endfield |
 | `fex` | MIT, like FEX | FineWine's own; local only (FEX does not accept AI-written code) |
-| `dxmt` | LGPL-2.1-or-later, like DXMT | FineWine's own, `0020` contributed in pull request 144 |
+| `dxmt` | LGPL-2.1-or-later, like DXMT | FineWine's own, `0020` contributed in pull request 144, `0021` contributed with the `rosetta` series |
+| `rosetta` | LGPL-2.1-or-later, like Wine | contributed; `0002` ported from CrossOver 26.3's Wine source |
 | `dxvk` | as DXVK | FineWine's own |
 | `gldirect` | MIT (Siliconium's patch) | Siliconium |
 | `mtld3d` | Zlib, like mtld3d | FineWine's own |
@@ -1382,6 +1385,50 @@ a private prefix first ([53-fex-2612-update.md](../docs/project-information/53-f
   the built DLLs for the instruction. Write-up:
   [`docs/project-information/53-fex-2612-update.md`](../docs/project-information/53-fex-2612-update.md).
 
+## `rosetta/` — the x86_64 runtime, under Rosetta 2
+
+An experimental second Wine runtime: the same Wine 12.0-rc1, built for x86_64 and run by
+Rosetta 2, with no FEX. It is for games whose anti-cheat refuses an ARM64 Windows: Azur
+Promilia's Anti-Cheat Expert stops on FineWine's ARM64 runtime with "does not support the
+current architecture processor" (1-1811-0), and starts on this one.
+
+`scripts/build-rosetta-deps.sh` builds x86_64 FreeType and GnuTLS, and
+`scripts/build-rosetta-runtime.sh` then applies `runtime/` and this folder to Wine, builds
+it for x86_64 and i386, builds DXMT for x86_64 (`DXMT_ARCH=x86_64 scripts/build-dxmt.sh`,
+the same source and patches as the ARM64 runtime) and writes a `runtime.json` with
+`"architecture": "x86_64"`. Copy `build/rosetta-runtime` into
+`~/Library/Application Support/FineWine/Runtimes/` and restart FineWine to use it.
+
+**What of `runtime/` is left out.** `ARM/` is not applied. Of `runtime/`, 19 patches are
+skipped (the list is in the script): `0002` moves the user shared data page for ARM64, and an
+x86_64 Wine with it faults in its first process; the others move 32-bit programs into a window
+above 4 GB or build on that (`0043` and what needs its symbols, such as `0048` and `0102`), or
+need the `ARM/` anti-cheat patches (`0150`). Only `0002` was shown to break the build by
+bisecting; the rest were left out by what they touch. `replaces/0058` is `runtime/0058` with
+its one `virtual.c` hunk placed by hand, since that hunk's context comes from a skipped patch.
+
+So this runtime has FineWine's display, input, overlay, MSync and compatibility patches, but
+none of the `ARM/` anti-cheat work: a game that needs those driver callbacks is not helped by
+it.
+
+| Patch | What it does | Origin |
+|---|---|---|
+| `0001` | step over multi-byte NOPs that Rosetta 2 faults on | contributed |
+| `0002` | 32-bit programs under Rosetta 2 | CodeWeavers (CrossOver 26.3's Wine, LGPL), ported |
+| `0003` | GSBASE points at the TEB again after a direct system call | contributed |
+
+- `0001-ntdll-handle-multibyte-nops.patch`: Rosetta 2 raises SIGILL for some encodings of
+  `0F 1F /0`. The handler decodes the instruction and steps over it. The same Rosetta behaviour
+  as [`x64/stage1-macos/`](#x64stage1-macos--macos-and-rosetta-2-fixes) `0001`. Test:
+  `tests/runtime/rosetta-nop.c`.
+- `0002-wow64cpu-wow64-ntdll-32-bit-programs-under-rosetta.patch`: CrossOver's hacks 20760,
+  26470/26456 and 18947: a far call into 64-bit code, no 16-bit LDT entries (they hang
+  Rosetta), and Rosetta retranslates code written into another process. Without it a 32-bit
+  program does not start. Run with 32-bit `cmd.exe`.
+- `0003-ntdll-set-gsbase-back-to-the-teb-after-a-direct-system-call.patch`: a `syscall`
+  instruction a program runs itself reaches Wine through SIGSYS, and the handler returned into
+  the dispatcher with GSBASE still on the pthread data. Found with Azur Promilia.
+
 ## `dxmt/` — Direct3D 10 and 11 on Metal
 
 Applied by `scripts/build-dxmt.sh` to DXMT at `DXMT_COMMIT` in `finewine-sources.lock`, in name
@@ -1410,6 +1457,7 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
 | `0018` | HDR keeps its brightness and is tone-mapped to the screen | FineWine |
 | `0019` | the shared overlay header has the pipeline counters | FineWine |
 | `0020` | count Metal views per window (white screen on swap chain recreation) | contributed (pull request 144, issue 82) |
+| `0021` | a DLSS evaluation without all four textures is refused | contributed (with the `rosetta` series) |
 
 - `0001-dxgi-hand-direct3d-12-swap-chains-to-wine-s-dxgi.patch` is the DXMT half of runtime
   patch 0007: DXMT's DXGI forwards swap chain creation for a Direct3D 12 command queue to
@@ -1505,6 +1553,12 @@ order (two patches share the number `0009`). The DLLs are built for ARM64EC with
   `winemetal_unix.c` and released with the last swap chain. Numbered 0009 until 2026-12-10 (it shared
   that number with the Star Rail patch); moved to the end, where it applies cleanly and gives
   the same source. Test: `tests/runtime/d3d11-window.c`.
+- `0021-d3d11-nvngx-a-dlss-evaluation-without-all-four-textures-is-refused.patch`: a game can
+  evaluate DLSS with the Depth or MotionVectors parameter set to a null resource, and
+  `TemporalUpscale` then read through the null pointer. Azur Promilia does this with Depth as
+  it starts rendering and crashed before its title screen. The evaluation now fails with
+  `NVSDK_NGX_Result_FAIL_InvalidParameter` and the game's later, complete evaluations are
+  upscaled. Run with the game on the x86_64 runtime; not run on the ARM64 runtime.
 - `build-arm64ec-finewine.txt` is the meson cross file `scripts/build-dxmt.sh` builds DXMT with.
   It is DXMT's own ARM64EC cross file plus one linker flag (see the comment in the file).
 

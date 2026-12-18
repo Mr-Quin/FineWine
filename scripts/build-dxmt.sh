@@ -34,6 +34,8 @@
 #   scripts/build-dxmt.sh all       # everything above
 #
 # Env: BUILD_DIR (default ./build), DXMT_COMMIT, RUNTIME_DIR (default build/finewine-runtime),
+#      DXMT_ARCH (aarch64, or x86_64 for the Rosetta runtime of scripts/build-rosetta-runtime.sh,
+#      which sets the folders below it too),
 #      METAL_DEVELOPER_DIR (an Xcode's Contents/Developer that has the Metal toolchain; found
 #      automatically among /Applications/Xcode*.app if unset).
 set -euo pipefail
@@ -42,16 +44,38 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$REPO/build}"
 # winemetal.so runs in FineWine's runtime, which supports macOS 26 and later (the patcher, 15+, does not use it).
 export MACOSX_DEPLOYMENT_TARGET="26.0"
-RUNTIME_DIR="${RUNTIME_DIR:-$BUILD_DIR/finewine-runtime}"
+ARCH="${DXMT_ARCH:-aarch64}"
 SRC="$BUILD_DIR/dxmt-src"
-OBJ="$BUILD_DIR/dxmt-build"
-STAGE="$BUILD_DIR/dxmt-install"
-OBJ32="$BUILD_DIR/dxmt-build-32"
-STAGE32="$BUILD_DIR/dxmt-install-32"
-LLVM="$BUILD_DIR/dxmt-llvm"
-MINGW="$BUILD_DIR/llvm-mingw"
-WINE_OBJ="$BUILD_DIR/finewine-runtime-build"
-CROSS_FILE="$REPO/patches/dxmt/build-arm64ec-finewine.txt"
+if [ "$ARCH" = x86_64 ]; then
+  RUNTIME_DIR="${RUNTIME_DIR:-$BUILD_DIR/rosetta-runtime}"
+  OBJ="$BUILD_DIR/dxmt-build-x86_64"
+  STAGE="$BUILD_DIR/dxmt-install-x86_64"
+  OBJ32="$BUILD_DIR/dxmt-build-x86_64-32"
+  STAGE32="$BUILD_DIR/dxmt-install-x86_64-32"
+  LLVM="$BUILD_DIR/dxmt-llvm-x86_64"
+  LLVM_ARCH=x86_64
+  WINE_OBJ="${WINE_OBJ:-$BUILD_DIR/ros-obj}"
+  CROSS_FILE="$SRC/build-win64.txt"
+  CC64=x86_64-w64-mingw32-gcc
+  # Homebrew's mingw-w64, the compiler the Rosetta Wine is built with.
+  MINGW="$(dirname "$(dirname "$(command -v "$CC64" || echo /nonexistent/bin/x)")")"
+  # This Wine has no window for 32-bit programs, so the symbol winemetal.so reads its base
+  # from is absent. The reference is weak and reads as no window.
+  WINDOW_LINK_ARG="-Wl,-U,___wine_wow_window_base"
+else
+  RUNTIME_DIR="${RUNTIME_DIR:-$BUILD_DIR/finewine-runtime}"
+  OBJ="$BUILD_DIR/dxmt-build"
+  STAGE="$BUILD_DIR/dxmt-install"
+  OBJ32="$BUILD_DIR/dxmt-build-32"
+  STAGE32="$BUILD_DIR/dxmt-install-32"
+  LLVM="$BUILD_DIR/dxmt-llvm"
+  LLVM_ARCH=arm64
+  MINGW="$BUILD_DIR/llvm-mingw"
+  WINE_OBJ="$BUILD_DIR/finewine-runtime-build"
+  CROSS_FILE="$REPO/patches/dxmt/build-arm64ec-finewine.txt"
+  CC64=arm64ec-w64-mingw32-gcc
+  WINDOW_LINK_ARG=""
+fi
 
 log(){ printf '\n\033[1m==> %s\033[0m\n' "$*"; }
 die(){ echo "ERROR: $*" >&2; exit 1; }
@@ -70,23 +94,23 @@ find_metal_xcode(){
 cmd_llvm(){
   if [ -f "$LLVM/lib/libLLVMCore.a" ]; then echo "LLVM 15: already built in $LLVM"; return; fi
   log "Building LLVM 15 static libraries (once, about 20 minutes)"
-  rm -rf "$BUILD_DIR/dxmt-llvm-project" "$BUILD_DIR/dxmt-llvm-build"
+  rm -rf "$BUILD_DIR/dxmt-llvm-project" "$LLVM-build"
   # The tag is fetched by name and then checked against the pinned commit.
   git init -q "$BUILD_DIR/dxmt-llvm-project"
   git -C "$BUILD_DIR/dxmt-llvm-project" fetch -q --depth 1 https://github.com/llvm/llvm-project.git "refs/tags/$DXMT_LLVM_TAG"
   git -C "$BUILD_DIR/dxmt-llvm-project" checkout -q FETCH_HEAD
   lock_check "LLVM $DXMT_LLVM_TAG" "$(git -C "$BUILD_DIR/dxmt-llvm-project" rev-parse HEAD)" "$DXMT_LLVM_COMMIT"
-  cmake -B "$BUILD_DIR/dxmt-llvm-build" -S "$BUILD_DIR/dxmt-llvm-project/llvm" -G Ninja \
-    -DCMAKE_INSTALL_PREFIX="$LLVM" -DCMAKE_OSX_ARCHITECTURES=arm64 -DLLVM_HOST_TRIPLE=arm64-apple-darwin \
+  cmake -B "$LLVM-build" -S "$BUILD_DIR/dxmt-llvm-project/llvm" -G Ninja \
+    -DCMAKE_INSTALL_PREFIX="$LLVM" -DCMAKE_OSX_ARCHITECTURES="$LLVM_ARCH" -DLLVM_HOST_TRIPLE="$LLVM_ARCH-apple-darwin" \
     -DLLVM_ENABLE_ASSERTIONS=On -DLLVM_ENABLE_ZSTD=Off -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_CXX_FLAGS="-D_LIBCPP_KEEP_TRANSITIVE_INCLUDES_LLVM23" -DLLVM_TARGETS_TO_BUILD="" \
     -DLLVM_BUILD_TOOLS=Off -DLLVM_INCLUDE_BENCHMARKS=Off -DLLVM_INCLUDE_TESTS=Off \
     -DBUG_REPORT_URL="https://github.com/3Shain/dxmt" -DPACKAGE_VENDOR="DXMT" \
-    -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off > "$BUILD_DIR/dxmt-llvm-configure.log" 2>&1 \
-    || die "LLVM configure failed, see $BUILD_DIR/dxmt-llvm-configure.log"
-  cmake --build "$BUILD_DIR/dxmt-llvm-build" > "$BUILD_DIR/dxmt-llvm-build.log" 2>&1 \
-    || die "LLVM build failed, see $BUILD_DIR/dxmt-llvm-build.log"
-  cmake --install "$BUILD_DIR/dxmt-llvm-build" > "$BUILD_DIR/dxmt-llvm-install.log" 2>&1
+    -DLLVM_VERSION_PRINTER_SHOW_HOST_TARGET_INFO=Off > "$LLVM-configure.log" 2>&1 \
+    || die "LLVM configure failed, see $LLVM-configure.log"
+  cmake --build "$LLVM-build" > "$LLVM-build.log" 2>&1 \
+    || die "LLVM build failed, see $LLVM-build.log"
+  cmake --install "$LLVM-build" > "$LLVM-install.log" 2>&1
 }
 
 cmd_fetch(){
@@ -112,10 +136,10 @@ cmd_apply(){
 }
 
 cmd_build(){
-  log "Building DXMT for ARM64X"
+  log "Building DXMT for $ARCH"
   [ -d "$SRC" ] || die "run 'fetch' first"
   [ -f "$LLVM/lib/libLLVMCore.a" ] || die "run 'llvm' first"
-  [ -x "$MINGW/bin/arm64ec-w64-mingw32-gcc" ] || die "no llvm-mingw: run scripts/build-fex.sh toolchain"
+  [ -x "$MINGW/bin/$CC64" ] || die "no $CC64: run scripts/build-fex.sh toolchain (x86_64: brew install mingw-w64)"
   [ -f "$WINE_OBJ/Makefile" ] || die "no Wine build tree: run scripts/build-finewine-runtime.sh"
   local xcode; xcode="$(find_metal_xcode)" \
     || die "no Xcode with the Metal toolchain found. Install it with: xcodebuild -downloadComponent MetalToolchain"
@@ -126,11 +150,12 @@ cmd_build(){
   # into the source tree.
   ( cd "$SRC" && meson setup --cross-file "$CROSS_FILE" -Dnative_llvm_path="$LLVM" \
       -Dwine_build_path="$WINE_OBJ" -Denable_nvapi=true -Denable_nvngx=true \
+      ${WINDOW_LINK_ARG:+-Dbuild.c_link_args="$WINDOW_LINK_ARG" -Dbuild.cpp_link_args="$WINDOW_LINK_ARG"} \
       "$OBJ" --buildtype release --prefix "$STAGE" --strip ) \
     > "$BUILD_DIR/dxmt-setup.log" 2>&1 || die "meson setup failed, see $BUILD_DIR/dxmt-setup.log"
   meson compile -C "$OBJ" > "$BUILD_DIR/dxmt-compile.log" 2>&1 || die "build failed, see $BUILD_DIR/dxmt-compile.log"
   meson install -C "$OBJ" > "$BUILD_DIR/dxmt-install.log" 2>&1 || die "install failed, see $BUILD_DIR/dxmt-install.log"
-  ls "$STAGE/aarch64-windows/"*.dll "$STAGE/aarch64-unix/winemetal.so" >/dev/null || die "the build is missing files"
+  ls "$STAGE/$ARCH-windows/"*.dll "$STAGE/$ARCH-unix/winemetal.so" >/dev/null || die "the build is missing files"
   echo "built: $STAGE"
   build_32
 }
@@ -199,24 +224,24 @@ CNF
 
 cmd_install(){
   log "Installing DXMT into the runtime"
-  [ -f "$STAGE/aarch64-unix/winemetal.so" ] || die "run 'build' first"
+  [ -f "$STAGE/$ARCH-unix/winemetal.so" ] || die "run 'build' first"
   [ -f "$RUNTIME_DIR/runtime.json" ] || die "no runtime at $RUNTIME_DIR (run scripts/build-finewine-runtime.sh all)"
-  local pe="$RUNTIME_DIR/lib/wine/aarch64-windows" unix="$RUNTIME_DIR/lib/wine/aarch64-unix" sel="$RUNTIME_DIR/lib/dxmt/aarch64-windows"
+  local pe="$RUNTIME_DIR/lib/wine/$ARCH-windows" unix="$RUNTIME_DIR/lib/wine/$ARCH-unix" sel="$RUNTIME_DIR/lib/dxmt/$ARCH-windows"
   rm -rf "$RUNTIME_DIR/lib/dxmt"; mkdir -p "$sel"
   # The Direct3D DLLs go in their own folder, which a prefix selects through WINEDLLPATH.
-  for dll in d3d11 d3d10core dxgi; do cp "$STAGE/aarch64-windows/$dll.dll" "$sel/"; done
+  for dll in d3d11 d3d10core dxgi; do cp "$STAGE/$ARCH-windows/$dll.dll" "$sel/"; done
   # The Metal bridge is not a replacement for anything in Wine, and Wine only loads a built-in
   # DLL that has a file in the prefix, so it lives with Wine's own DLLs: every new prefix then
   # gets it (existing ones after `wineboot --update`).
-  cp "$STAGE/aarch64-windows/winemetal.dll" "$pe/winemetal.dll"
+  cp "$STAGE/$ARCH-windows/winemetal.dll" "$pe/winemetal.dll"
   # DXMT's stand-ins for NVIDIA's libraries: nvngx.dll turns DLSS upscaling into MetalFX, and
   # nvapi64.dll answers the NVAPI calls games make beside it. Games load both by name from
   # system32, so like the Metal bridge they have to be among Wine's own DLLs. They stay inert
   # unless DXMT_ENABLE_NVEXT=1 is set, which FineWine does for a prefix with "DLSS through
   # MetalFX" on: DXMT then registers nvngx.dll where the DLSS SDK inside a game looks for it.
-  cp "$STAGE/aarch64-windows/nvapi64.dll" "$pe/"
-  sign_nvngx "$STAGE/aarch64-windows/nvngx.dll" "$pe/nvngx.dll"
-  cp "$STAGE/aarch64-unix/winemetal.so" "$unix/winemetal.so"
+  cp "$STAGE/$ARCH-windows/nvapi64.dll" "$pe/"
+  sign_nvngx "$STAGE/$ARCH-windows/nvngx.dll" "$pe/nvngx.dll"
+  cp "$STAGE/$ARCH-unix/winemetal.so" "$unix/winemetal.so"
   install_name_tool -add_rpath "@loader_path/../.." "$unix/winemetal.so" 2>/dev/null || true
   codesign --force --sign - "$unix/winemetal.so" 2>/dev/null
   # The 32-bit Windows DLLs, beside the others: Wine picks the folder by the program's kind.

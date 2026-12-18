@@ -1,0 +1,28 @@
+ntdll: set GSBASE back to the TEB after a direct system call on macOS
+
+The SIGSYS handler and the int 0x2e path return into the syscall dispatcher,
+which reads the TEB through %gs. init_handler() had pointed GSBASE at the
+pthread data, and nothing pointed it back, so the dispatcher faulted and every
+syscall instruction a program ran itself failed.
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index adfab3b..60671ec 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -1932,6 +1932,7 @@ static inline BOOL handle_interrupt( struct thread_data *data, ucontext_t *sigco
+         }
+         RIP_sig(sigcontext) += 2;
+         handle_syscall_opcode( sigcontext, data );
++        leave_handler( data, sigcontext );
+         return TRUE;
+     default:
+         return FALSE;
+@@ -2630,6 +2687,8 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     }
+ #endif
+     handle_syscall_opcode( _sigcontext, data );
++    /* the dispatcher this returns into reads the TEB through %gs */
++    leave_handler( data, sigcontext );
+ }
+ #endif
+ 

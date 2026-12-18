@@ -1,0 +1,84 @@
+ntdll: step over multi-byte NOPs that Rosetta 2 faults on
+
+Rosetta 2 raises an illegal instruction for some encodings of the multi-byte NOP (0F 1F /0)
+that real x86 processors run, among them forms with a register operand. Programs protected
+by Anti-Cheat Expert contain them, and stopped before their first window.
+
+The SIGILL handler now decodes the instruction, prefixes and addressing bytes included, and
+when it is a NOP moves RIP past it. LOCK and repeat prefixes are left to fault as they do on
+a processor. Test: tests/runtime/rosetta-nop.c, run by scripts/build-rosetta-runtime.sh.
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+index adfab3b..12e4de9 100644
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2269,6 +2269,55 @@ static inline BOOL check_invalid_gsbase( struct thread_data *data, ucontext_t *u
+ }
+ 
+ 
++#ifdef __APPLE__
++static inline BOOL handle_multibyte_nop( ucontext_t *sigcontext, CONTEXT *context )
++{
++    BYTE instr[15], modrm;
++    unsigned int p = 0, mod, rm, disp = 0;
++    unsigned int len = virtual_uninterrupted_read_memory( (BYTE *)context->Rip, instr, sizeof(instr) );
++
++    while (p < len)
++    {
++        switch (instr[p])
++        {
++        case 0xf0: /* LOCK is invalid on NOP. */
++        case 0xf2: /* Do not accept undocumented repeat-prefix forms. */
++        case 0xf3:
++            return FALSE;
++        case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x64: case 0x65:
++        case 0x66: case 0x67:
++        case 0x40: case 0x41: case 0x42: case 0x43:
++        case 0x44: case 0x45: case 0x46: case 0x47:
++        case 0x48: case 0x49: case 0x4a: case 0x4b:
++        case 0x4c: case 0x4d: case 0x4e: case 0x4f:
++            p++;
++            continue;
++        }
++        break;
++    }
++    if (len - p < 3 || instr[p] != 0x0f || instr[p + 1] != 0x1f) return FALSE;
++    p += 2;
++    modrm = instr[p++];
++    if (modrm & 0x38) return FALSE; /* Only /0 is documented. */
++    mod = modrm >> 6;
++    rm = modrm & 7;
++    if (mod != 3 && rm == 4)
++    {
++        BYTE sib;
++        if (p >= len) return FALSE;
++        sib = instr[p++];
++        if (mod == 0 && (sib & 7) == 5) disp = 4;
++    }
++    if (mod == 1) disp = 1;
++    else if (mod == 2 || (mod == 0 && rm == 5)) disp = 4;
++    if (disp > len - p) return FALSE;
++    p += disp;
++    RIP_sig(sigcontext) += p;
++    TRACE_(seh)( "skipped multi-byte NOP (0F 1F /0), length %u\n", p );
++    return TRUE;
++}
++#endif
++
+ /**********************************************************************
+  *		segv_handler
+  *
+@@ -2292,6 +2341,13 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+         rec.ExceptionCode = EXCEPTION_ARRAY_BOUNDS_EXCEEDED;
+         break;
+     case TRAP_x86_PRIVINFLT:   /* Invalid opcode exception */
++#ifdef __APPLE__
++        if (handle_multibyte_nop( sigcontext, &context.c ))
++        {
++            leave_handler( data, sigcontext );
++            return;
++        }
++#endif
+         rec.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+         break;
+     case TRAP_x86_STKFLT:  /* Stack fault */
