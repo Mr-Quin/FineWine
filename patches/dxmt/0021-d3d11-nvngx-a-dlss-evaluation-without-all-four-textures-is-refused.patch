@@ -1,0 +1,40 @@
+d3d11, nvngx: a DLSS evaluation without all four textures is refused
+
+A game can call NVSDK_NGX_D3D11_EvaluateFeature with the Depth or MotionVectors parameter set
+to a null resource. The parameter is present, so the Get succeeds, and TemporalUpscale then
+read the texture of a null resource and the game died with an access violation.
+
+Azur Promilia (Unity, NVUnityPlugin, NGX SDK 3.10.4) does this with Depth as it starts
+rendering, so with DLSS on it crashed before its title screen.
+
+The evaluation now returns NVSDK_NGX_Result_FAIL_InvalidParameter when the colour, output,
+depth or motion vector texture is null, and TemporalUpscale returns without drawing. The game
+goes on, and its later evaluations, which do have all four, are upscaled with MetalFX.
+
+Run with Azur Promilia on the x86_64 runtime of scripts/build-rosetta-runtime.sh: it reaches
+the game world with MetalFX temporal scaling from 1510x985 to 2560x1670.
+
+diff --git a/src/d3d11/d3d11_context_impl.cpp b/src/d3d11/d3d11_context_impl.cpp
+--- a/src/d3d11/d3d11_context_impl.cpp
++++ b/src/d3d11/d3d11_context_impl.cpp
+@@ -5259,6 +5259,8 @@
+   void STDMETHODCALLTYPE TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D11_DESC *pDesc) final {
+     std::lock_guard<typename ContextInternalState::device_mutex_t> lock(ctx_->mutex);
+     Rc<Texture> input, output, depth, motion_vector, exposure;
++    if (!pDesc->Color || !pDesc->Output || !pDesc->Depth || !pDesc->MotionVector)
++      return;
+     if (!(input = static_cast<D3D11ResourceCommon *>(pDesc->Color)->texture()))
+       return;
+     if (!(output = static_cast<D3D11ResourceCommon *>(pDesc->Output)->texture()))
+diff --git a/src/nvngx/nvngx.cpp b/src/nvngx/nvngx.cpp
+--- a/src/nvngx/nvngx.cpp
++++ b/src/nvngx/nvngx.cpp
+@@ -103,6 +103,8 @@
+     if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_Depth, (ID3D11Resource **)&depth)))
+       return NVNGX_RESULT_INVALID_PARAMETER;
+     if (NVNGX_FAILED(parameters->Get(NVNGX_Parameter_MotionVectors, (ID3D11Resource **)&mv)))
++      return NVNGX_RESULT_INVALID_PARAMETER;
++    if (!input || !output || !depth || !mv)
+       return NVNGX_RESULT_INVALID_PARAMETER;
+     parameters->Get(NVNGX_Parameter_ExposureTexture, (ID3D11Resource **)&exposure);
+ 
